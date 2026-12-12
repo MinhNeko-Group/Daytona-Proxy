@@ -88,7 +88,7 @@ async def _open_destination(host: str, port: int, allow_private: bool) -> tuple[
 
 
 async def _write_error(writer: asyncio.StreamWriter, status: int, message: str, *, auth: bool = False) -> None:
-    reason = {400: "Bad Request", 403: "Forbidden", 407: "Proxy Authentication Required", 502: "Bad Gateway", 504: "Gateway Timeout"}.get(status, "Error")
+    reason = {400: "Bad Request", 403: "Forbidden", 407: "Proxy Authentication Required", 417: "Expectation Failed", 502: "Bad Gateway", 504: "Gateway Timeout"}.get(status, "Error")
     extra = b"Proxy-Authenticate: Basic realm=\"Daytona-Proxy\"\r\n" if auth else b""
     body = (message + "\n").encode("utf-8")
     writer.write(
@@ -214,6 +214,12 @@ async def _handle(reader: asyncio.StreamReader, client: asyncio.StreamWriter, to
             await _write_error(client, 407, "Proxy authentication required", auth=True)
             return
 
+        expectations = [value.strip().lower() for value in headers.get("expect", [])]
+        if any(value != "100-continue" for value in expectations):
+            await _write_error(client, 417, "Unsupported expectation")
+            return
+        expect_continue = bool(expectations)
+
         is_connect = method.upper() == "CONNECT"
         if is_connect:
             host, port = _parse_authority(target)
@@ -237,7 +243,10 @@ async def _handle(reader: asyncio.StreamReader, client: asyncio.StreamWriter, to
         except PermissionError:
             await _write_error(client, 403, "Destination resolves to a private or reserved IP address")
             return
-        except (OSError, asyncio.TimeoutError, socket.gaierror):
+        except asyncio.TimeoutError:
+            await _write_error(client, 504, "Timed out connecting to destination")
+            return
+        except (OSError, socket.gaierror):
             await _write_error(client, 502, "Could not connect to destination")
             return
 
@@ -248,7 +257,7 @@ async def _handle(reader: asyncio.StreamReader, client: asyncio.StreamWriter, to
             return
 
         # Remove hop-by-hop/proxy credentials, including headers nominated by Connection.
-        hop = {"connection", "proxy-connection", "proxy-authorization", "keep-alive", "te", "upgrade"}
+        hop = {"connection", "proxy-connection", "proxy-authorization", "keep-alive", "te", "upgrade", "expect"}
         for value in headers.get("connection", []):
             hop.update(part.strip().lower() for part in value.split(","))
         if hop.intersection({"content-length", "transfer-encoding", "host"}):
@@ -264,6 +273,11 @@ async def _handle(reader: asyncio.StreamReader, client: asyncio.StreamWriter, to
         outbound.extend(("Connection: close\r\n", "\r\n"))
         upstream.write("".join(outbound).encode("latin-1"))
         await upstream.drain()
+        if expect_continue:
+            # The client is waiting for this interim response before sending its body.
+            # We remove Expect upstream, so the origin will simply read the body.
+            client.write(b"HTTP/1.1 100 Continue\r\n\r\n")
+            await client.drain()
         await _relay_request_body(reader, upstream, headers, timeout)
         try:
             upstream.write_eof()

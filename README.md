@@ -10,20 +10,11 @@ HTTP forward proxy viết bằng Python chuẩn, hỗ trợ HTTP và HTTPS qua `
 - Hỗ trợ HTTP proxy request và tunnel HTTPS `CONNECT`.
 - Có thể chạy trực tiếp bằng Python hoặc đóng gói với Docker.
 
-> **Bảo mật:** Không triển khai proxy mở. Đặt `PROXY_AUTH_TOKEN` thành secret ngẫu nhiên mạnh và chỉ lưu trong phần quản lý secrets của hosting/Daytona. Proxy này không giải mã TLS bên trong tunnel HTTPS. `PROXY_ALLOW_PRIVATE=true` tắt hàng rào chặn mạng nội bộ và không được khuyến nghị. Kiểm tra điều khoản sử dụng của hosting trước khi cung cấp dịch vụ proxy.
+> **Bảo mật:** Không triển khai proxy mở. Đặt `PROXY_AUTH_TOKEN` thành secret ngẫu nhiên mạnh và chỉ lưu trong phần quản lý secrets của Railway/Daytona. Proxy này không giải mã TLS bên trong tunnel HTTPS. `PROXY_ALLOW_PRIVATE=true` tắt hàng rào chặn mạng nội bộ và không được khuyến nghị. Kiểm tra điều khoản sử dụng của Railway trước khi cung cấp dịch vụ proxy.
 
-## Nền tảng hosting
+## Triển khai trên Railway
 
-Proxy cần một cổng **TCP công khai** có thể nhận cả yêu cầu HTTP proxy thông thường lẫn `CONNECT`. Chỉ việc chạy được Python hoặc có URL HTTPS chưa đảm bảo nền tảng chuyển tiếp được `CONNECT`.
-
-| Nền tảng | Mức phù hợp | Lưu ý |
-|---|---|---|
-| **Railway** | **Khuyến nghị** | Tạo **TCP Proxy** tới cổng nội bộ của ứng dụng. Daytona cần dùng hostname và cổng TCP Railway cấp, không dùng HTTP domain thông thường. |
-| **WispByte** | Có điều kiện | Dùng khi gói/server của bạn có cổng inbound TCP công khai và chính sách cho phép proxy. Bind đúng cổng được cấp trong Console. |
-| **Render** | Không khuyến nghị cho public proxy này | Render Web Service nhận HTTP qua ingress; tài liệu không cam kết chuyển tiếp raw TCP/HTTP `CONNECT`. Private Service hỗ trợ giao thức/cổng TCP nhưng chỉ truy cập trong private network Render, không trực tiếp từ Daytona bên ngoài. |
-| Hosting Python/container khác | Có điều kiện | Cần TCP inbound công khai, kết nối lâu đủ ổn định, và phải cho phép tunnel `CONNECT`; kiểm tra chính sách của nhà cung cấp. |
-
-### Railway (khuyến nghị)
+Proxy cần cổng **TCP công khai** để nhận HTTP proxy và HTTPS `CONNECT`. Hãy dùng **Railway TCP Proxy**, không dùng HTTP domain thông thường.
 
 1. Tạo project/service từ repository này trên Railway.
 2. Trong **Variables**, đặt `PROXY_AUTH_TOKEN` bằng secret ngẫu nhiên mạnh. Có thể tạo secret bằng `python3 -c 'import secrets; print(secrets.token_urlsafe(32))'`. Không đặt token thật trong Git.
@@ -32,19 +23,6 @@ Proxy cần một cổng **TCP công khai** có thể nhận cả yêu cầu HTT
 5. Dùng **hostname và port TCP được cấp** ở bước Daytona bên dưới. Không dùng HTTP domain của Railway thay cho TCP Proxy.
 
 Railway cung cấp port TCP public riêng; port public đó có thể khác internal `PROXY_PORT`. Ứng dụng phải lắng nghe trên cổng nội bộ đã cấu hình trong TCP Proxy.
-
-### WispByte
-
-1. Tạo Python server và đưa repository vào server (ví dụ qua GitHub integration hoặc file manager).
-2. Trong Console, xem **Server info → Address**. Dùng port sau dấu `:` làm cổng lắng nghe, theo hướng dẫn WispByte.
-3. Trong **Startup / Server Configuration**, đặt `PROXY_AUTH_TOKEN` và `PROXY_PORT` bằng cổng được cấp. Nếu biến `PROXY_PORT` không thể thêm ở panel, sửa startup command thành `PROXY_PORT=<cổng-được-cấp> python3 proxy.py`; vẫn nên giữ token trong biến cấu hình bí mật thay vì viết vào command.
-4. Đặt startup command chạy `python3 proxy.py`, start server, rồi dùng đúng hostname và port được cấp để kiểm tra kết nối từ bên ngoài.
-
-Chỉ tiếp tục nếu cổng đó thực sự nhận inbound TCP từ Daytona và gói/điều khoản WispByte cho phép chạy proxy. Nếu chỉ có web-domain/HTTP forwarding mà không có TCP port công khai, tunnel `CONNECT` có thể không hoạt động.
-
-### Render
-
-Có thể triển khai container/Python app thành Render Web Service và ứng dụng sẽ dùng `PORT` do Render cung cấp khi `PROXY_PORT` không được đặt. Tuy nhiên, Render Web Service là cổng HTTP(S) qua ingress, không phải cổng raw TCP; vì vậy không thể cam kết HTTPS `CONNECT` sẽ tới proxy như mong muốn. Render Private Service nhận các giao thức TCP nhưng chỉ có thể được truy cập qua private network của Render. Chỉ dùng Render cho proxy này nếu bạn đã xác minh đường public của dịch vụ chuyển tiếp `CONNECT` đúng cách; nếu không, chọn Railway TCP Proxy hoặc hosting có public TCP port.
 
 ## Cấu hình Daytona — cách khuyến nghị
 
@@ -73,7 +51,7 @@ Giá trị của `DAYTONA_OUTBOUND_PROXY_URL` có dạng:
 http://<TOKEN>@<TCP_PROXY_HOST>:<TCP_PROXY_PORT>
 ```
 
-Thay host/port bằng địa chỉ public TCP của provider. Server này nói HTTP proxy thường, kể cả khi nó dùng `CONNECT` để tunnel HTTPS, vì vậy URL thường bắt đầu bằng `http://`. `token_urlsafe()` chỉ sinh ký tự URL-safe; nếu token tự chọn có ký tự đặc biệt, URL-encode phần username.
+Thay host/port bằng địa chỉ TCP Proxy Railway đã cấp. Server này nói HTTP proxy thường, kể cả khi nó dùng `CONNECT` để tunnel HTTPS, vì vậy URL bắt đầu bằng `http://`. `token_urlsafe()` chỉ sinh ký tự URL-safe; nếu token tự chọn có ký tự đặc biệt, URL-encode phần username.
 
 Ví dụ: Railway cấp `daytona-proxy.proxy.rlwy.net:15140`, và secret là `abc...xyz`, thì URL có dạng `http://abc...xyz@daytona-proxy.proxy.rlwy.net:15140`.
 
@@ -154,8 +132,6 @@ python3 -m unittest discover -s tests -v
 
 - [Daytona — Network Limits / Outbound proxy](https://www.daytona.io/docs/en/network-limits/)
 - [Railway — TCP Proxy](https://docs.railway.com/networking/tcp-proxy) và [Variables](https://docs.railway.com/variables)
-- [Render — Web Services](https://render.com/docs/web-services) và [Private Services](https://render.com/docs/private-services)
-- [WispByte — Startup Settings](https://wispbyte.com/kb/startup-settings) và [Host a Simple Website](https://wispbyte.com/kb/static-web-server)
 
 ## Giấy phép
 
