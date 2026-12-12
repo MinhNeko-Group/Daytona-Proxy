@@ -306,7 +306,7 @@ async def main() -> None:
     if not _valid_token(token):
         raise SystemExit("Set PROXY_AUTH_TOKEN to a random secret of at least 24 characters.")
     host = os.getenv("PROXY_HOST", "0.0.0.0")
-    port = int(os.getenv("PROXY_PORT", "8080"))
+    port = int(os.getenv("PROXY_PORT", os.getenv("PORT", "8080")))
     timeout = float(os.getenv("PROXY_TIMEOUT", "30"))
     allow_private = _env_bool("PROXY_ALLOW_PRIVATE", False)
     if not 1 <= port <= 65535 or timeout <= 0:
