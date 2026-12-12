@@ -9,6 +9,7 @@ import hmac
 import ipaddress
 import logging
 import os
+import secrets
 import socket
 import sys
 from urllib.parse import urlsplit
@@ -16,21 +17,10 @@ from urllib.parse import urlsplit
 LOG = logging.getLogger("daytona_proxy")
 
 
-def _env_bool(name: str, default: bool = False) -> bool:
-    value = os.getenv(name)
-    return default if value is None else value.strip().lower() in {"1", "true", "yes", "on"}
-
-
-def _valid_token(token: str) -> bool:
-    return len(token) >= 24
-
-
-def _authorized(header_value: str | None, token: str) -> bool:
+def _authorized(header_value: str | None, expected_username: str, expected_password: str) -> bool:
     if not header_value:
         return False
     scheme, _, credential = header_value.partition(" ")
-    if scheme.lower() == "bearer":
-        return hmac.compare_digest(credential.strip(), token)
     if scheme.lower() != "basic":
         return False
     try:
@@ -38,8 +28,11 @@ def _authorized(header_value: str | None, token: str) -> bool:
     except (binascii.Error, UnicodeDecodeError, ValueError):
         return False
     username, separator, password = decoded.partition(":")
-    # Common proxy URLs are http://TOKEN@proxy:port; user:password is also accepted.
-    return hmac.compare_digest(username, token) or (bool(separator) and hmac.compare_digest(password, token))
+    return (
+        bool(separator)
+        and hmac.compare_digest(username.encode("utf-8"), expected_username.encode("utf-8"))
+        and hmac.compare_digest(password.encode("utf-8"), expected_password.encode("utf-8"))
+    )
 
 
 def _parse_authority(authority: str) -> tuple[str, int]:
@@ -55,21 +48,21 @@ def _parse_authority(authority: str) -> tuple[str, int]:
     return parsed.hostname, port
 
 
-def _destination_allowed(address: str, allow_private: bool) -> bool:
+def _destination_allowed(address: str) -> bool:
     try:
         ip = ipaddress.ip_address(address.split("%", 1)[0])
     except ValueError:
         return False
-    return allow_private or ip.is_global
+    return ip.is_global
 
 
-async def _open_destination(host: str, port: int, allow_private: bool) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+async def _open_destination(host: str, port: int) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
     loop = asyncio.get_running_loop()
     records = await loop.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     candidates: list[tuple[int, int, int, str, tuple]] = []
     for family, socktype, proto, canonname, sockaddr in records:
         address = sockaddr[0]
-        if _destination_allowed(address, allow_private):
+        if _destination_allowed(address):
             candidates.append((family, socktype, proto, canonname, sockaddr))
     if not candidates:
         raise PermissionError("destination resolves only to non-public addresses")
@@ -170,7 +163,7 @@ async def _relay_request_body(reader: asyncio.StreamReader, writer: asyncio.Stre
         await writer.drain()
 
 
-async def _handle(reader: asyncio.StreamReader, client: asyncio.StreamWriter, token: str, allow_private: bool, timeout: float) -> None:
+async def _handle(reader: asyncio.StreamReader, client: asyncio.StreamWriter, username: str, password: str, timeout: float) -> None:
     upstream: asyncio.StreamWriter | None = None
     peer = client.get_extra_info("peername")
     try:
@@ -210,7 +203,7 @@ async def _handle(reader: asyncio.StreamReader, client: asyncio.StreamWriter, to
             headers.setdefault(lower, []).append(val)
             parsed_headers.append((key, val))
 
-        if not _authorized(headers.get("proxy-authorization", [None])[0], token):
+        if not _authorized(headers.get("proxy-authorization", [None])[0], username, password):
             await _write_error(client, 407, "Proxy authentication required", auth=True)
             return
 
@@ -239,7 +232,7 @@ async def _handle(reader: asyncio.StreamReader, client: asyncio.StreamWriter, to
                 return
 
         try:
-            upstream_reader, upstream = await asyncio.wait_for(_open_destination(host, port, allow_private), timeout)
+            upstream_reader, upstream = await asyncio.wait_for(_open_destination(host, port), timeout)
         except PermissionError:
             await _write_error(client, 403, "Destination resolves to a private or reserved IP address")
             return
@@ -316,25 +309,24 @@ async def _handle(reader: asyncio.StreamReader, client: asyncio.StreamWriter, to
 
 
 async def main() -> None:
-    token = os.getenv("PROXY_AUTH_TOKEN", "")
-    if not _valid_token(token):
-        raise SystemExit("Set PROXY_AUTH_TOKEN to a random secret of at least 24 characters.")
+    username = secrets.token_urlsafe(12)
+    password = secrets.token_urlsafe(32)
     host = os.getenv("PROXY_HOST", "0.0.0.0")
     port = int(os.getenv("PROXY_PORT", os.getenv("PORT", "8080")))
     timeout = float(os.getenv("PROXY_TIMEOUT", "30"))
-    allow_private = _env_bool("PROXY_ALLOW_PRIVATE", False)
     if not 1 <= port <= 65535 or timeout <= 0:
         raise SystemExit("PROXY_PORT must be 1..65535 and PROXY_TIMEOUT must be positive.")
     logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO").upper(), format="%(asctime)s %(levelname)s %(message)s")
+    LOG.warning("Generated proxy credentials (anyone with log access can use them): username=%s password=%s", username, password)
     server = await asyncio.start_server(
-        lambda r, w: _handle(r, w, token, allow_private, timeout),
+        lambda r, w: _handle(r, w, username, password, timeout),
         host,
         port,
         limit=65536,
     )
     sockets = server.sockets or []
     for sock in sockets:
-        LOG.info("Proxy listening on %s (private destinations %s)", sock.getsockname(), "allowed" if allow_private else "blocked")
+        LOG.info("Proxy listening on %s (non-public destinations blocked)", sock.getsockname())
     async with server:
         await server.serve_forever()
 
